@@ -1,561 +1,680 @@
 The complete program used for Sections 7 and 8 follows. The input path in the configuration was replaced here by a generic file name; the original absolute path on the authors' computer is not needed to run the program (the path is set with --csv). Requirements: Python 3 with pandas, NumPy, scikit-learn, Matplotlib and seaborn. The re-run of Section 8.7 used Python 3.13.18, scikit-learn 1.9.1, pandas 3.0.5 and NumPy 2.5.3.
 
 
-from pathlib import Path
-import warnings
+from __future__ import annotations
 
+import argparse
+import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 import seaborn as sns
-
-from sklearn.preprocessing import StandardScaler
+from scipy.stats import hypergeom
 from sklearn.decomposition import PCA
-from sklearn.model_selection import train_test_split
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import classification_report
 from sklearn.metrics import (
+    accuracy_score,
+    average_precision_score,
+    classification_report,
     confusion_matrix,
+    f1_score,
     precision_score,
     recall_score,
-    f1_score,
-    accuracy_score,
+    roc_auc_score,
 )
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
 
 # ----------------------------- CONFIGURATION -----------------------------
 
-CSV_PATH = Path("C:\\Phd\\My Papers\\Paper 2\\Paper 2.2\\Dataset\\Dataset 1\\wind_turbine_maintenance_data.csv")
-OUTPUT_DIR = Path("pca_case_study_results")
+DEFAULT_CSV = Path("wind_turbine_maintenance_data.csv")
 
-TURBINE_COL = "Turbine_ID"
-LABEL_COL = "Maintenance_Label"
-WIND_COL = "Wind_Speed_mps"
+SHORT_NAMES = {
+    "Rotor_Speed_RPM": "Rotor speed",
+    "Wind_Speed_mps": "Wind speed",
+    "Power_Output_kW": "Power",
+    "Gearbox_Oil_Temp_C": "Gearbox oil T",
+    "Generator_Bearing_Temp_C": "Gen. bearing T",
+    "Vibration_Level_mmps": "Vibration",
+    "Ambient_Temp_C": "Ambient T",
+    "Humidity_pct": "Humidity",
+}
 
-FEATURES = [
-    "Rotor_Speed_RPM",
-    "Wind_Speed_mps",
-    "Power_Output_kW",
-    "Gearbox_Oil_Temp_C",
-    "Generator_Bearing_Temp_C",
-    "Vibration_Level_mmps",
-    "Ambient_Temp_C",
-    "Humidity_pct",
-]
 
-N_COMPONENTS = 3
-GLOBAL_T2_LIMIT = 7.878
-GLOBAL_SPE_LIMIT = 10.864
-N_WIND_REGIMES = 3
-REGIME_LIMIT_QUANTILE = 0.95
+@dataclass(frozen=True)
+class Config:
+    csv_path: Path = DEFAULT_CSV
+    output_dir: Path = Path("pca_case_study_results")
+    turbine_col: str = "Turbine_ID"
+    label_col: str = "Maintenance_Label"
+    wind_col: str = "Wind_Speed_mps"
+    features: tuple = tuple(SHORT_NAMES.keys())
+    n_components: int = 3
+    global_t2_limit: float | None = 7.878     # None -> use global_limit_quantile
+    global_spe_limit: float | None = 10.864   # None -> use global_limit_quantile
+    global_limit_quantile: float = 0.95
+    n_wind_regimes: int = 3
+    regime_limit_quantile: float = 0.95
+    rf_test_size: float = 0.20
+    random_state: int = 42
+    dpi: int = 300
+    sens_k: tuple = (2, 3, 4, 5, 6, 7)
+    sens_quantiles: tuple = (0.90, 0.95, 0.99)
+
 
 # ----------------------------- HELPER FUNCTIONS -----------------------------
 
-def calculate_scores(model, scaler, data):
-    """Return Hotelling T-squared and squared prediction error (SPE/Q)."""
-    x_scaled = scaler.transform(data[FEATURES])
+def calculate_scores(model, scaler, data, features):
+    """Hotelling T-squared and squared prediction error (SPE/Q)."""
+    x_scaled = scaler.transform(data[list(features)])
     scores = model.transform(x_scaled)
-
-    eigenvalues = model.explained_variance_
-    t2 = np.sum((scores ** 2) / eigenvalues, axis=1)
-
-    reconstructed = model.inverse_transform(scores)
-    residuals = x_scaled - reconstructed
+    t2 = np.sum(scores ** 2 / model.explained_variance_, axis=1)
+    residuals = x_scaled - model.inverse_transform(scores)
     spe = np.sum(residuals ** 2, axis=1)
-
     return t2, spe
 
 
+def fit_normal_pca(normal_df, cfg, n_components=None):
+    """Fit scaler + PCA using only normal (label 0) observations."""
+    scaler = StandardScaler()
+    x = scaler.fit_transform(normal_df[list(cfg.features)])
+    pca = PCA(n_components=n_components or cfg.n_components)
+    pca.fit(x)
+    return scaler, pca
+
+
 def calculate_metrics(y_true, y_pred):
-    """Calculate binary classification metrics; positive class = labels 1 or 2."""
-    tn, fp, fn, tp = confusion_matrix(
-        y_true, y_pred, labels=[0, 1]
-    ).ravel()
-
-    precision = precision_score(y_true, y_pred, zero_division=0)
-    recall = recall_score(y_true, y_pred, zero_division=0)
-    f1 = f1_score(y_true, y_pred, zero_division=0)
-    accuracy = accuracy_score(y_true, y_pred)
-    far = fp / (fp + tn) if (fp + tn) else 0.0
-
+    tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=[0, 1]).ravel()
     return {
-        "TN": int(tn),
-        "FP": int(fp),
-        "FN": int(fn),
-        "TP": int(tp),
-        "Accuracy": accuracy,
-        "Precision": precision,
-        "Recall": recall,
-        "F1_score": f1,
-        "False_Alarm_Rate": far,
+        "TN": int(tn), "FP": int(fp), "FN": int(fn), "TP": int(tp),
+        "Accuracy": accuracy_score(y_true, y_pred),
+        "Precision": precision_score(y_true, y_pred, zero_division=0),
+        "Recall": recall_score(y_true, y_pred, zero_division=0),
+        "F1_score": f1_score(y_true, y_pred, zero_division=0),
+        "False_Alarm_Rate": fp / (fp + tn) if (fp + tn) else 0.0,
         "Total_alarms": int(np.sum(y_pred)),
     }
 
 
-def fit_normal_pca(normal_df):
-    """Fit scaler and PCA using only normal (label 0) observations."""
-    scaler = StandardScaler()
-    x_normal_scaled = scaler.fit_transform(normal_df[FEATURES])
+def wilson_interval(k, n, z=1.96):
+    """95% Wilson score interval for a proportion k/n (returns fractions)."""
+    if n == 0:
+        return np.nan, np.nan
+    p = k / n
+    denom = 1 + z ** 2 / n
+    centre = (p + z ** 2 / (2 * n)) / denom
+    half = z * np.sqrt(p * (1 - p) / n + z ** 2 / (4 * n ** 2)) / denom
+    return centre - half, centre + half
 
-    pca = PCA(n_components=N_COMPONENTS)
-    pca.fit(x_normal_scaled)
 
-    return scaler, pca
+def random_flagging_reference(n_rows, n_pos, n_alarms, observed_tp):
+    """Hypergeometric reference for a detector flagging n_alarms rows at random."""
+    mean = n_alarms * n_pos / n_rows
+    p_frac = n_pos / n_rows
+    var = n_alarms * p_frac * (1 - p_frac) * (n_rows - n_alarms) / (n_rows - 1)
+    sd = float(np.sqrt(var))
+    z = (observed_tp - mean) / sd if sd > 0 else np.nan
+    p_one_sided = float(hypergeom.sf(observed_tp - 1, n_rows, n_pos, n_alarms))
+    return mean, sd, z, p_one_sided
 
 
-def save_global_plots(turbine_id, result_df, pca, metrics):
-    """Save explained-variance, T2/SPE monitoring, and confusion matrix plots."""
-    turbine_dir = OUTPUT_DIR / f"Turbine_{turbine_id}" / "Global_PCA"
-    turbine_dir.mkdir(parents=True, exist_ok=True)
+def sign_convention(components):
+    """Make the largest-magnitude loading of every PC positive (sign is arbitrary)."""
+    comps = components.copy()
+    for i in range(comps.shape[0]):
+        if comps[i, np.argmax(np.abs(comps[i]))] < 0:
+            comps[i] *= -1
+    return comps
 
-    # Explained variance
-    ratios = pca.explained_variance_ratio_
-    cumulative = np.cumsum(ratios)
 
-    fig, ax = plt.subplots(figsize=(8, 5))
-    x = np.arange(1, len(ratios) + 1)
-    ax.bar(x, ratios, label="Individual explained variance")
-    ax.plot(x, cumulative, marker="o", label="Cumulative explained variance")
-    ax.set_xlabel("Principal Component")
-    ax.set_ylabel("Explained variance ratio")
-    ax.set_title(f"Turbine {turbine_id}: PCA explained variance")
-    ax.set_xticks(x)
-    ax.set_ylim(0, 1)
-    ax.grid(alpha=0.25)
-    ax.legend()
-    fig.tight_layout()
-    fig.savefig(turbine_dir / "pca_explained_variance.png", dpi=300)
-    plt.close(fig)
-
-    # T2 monitoring chart
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(result_df.index, result_df["T2"], linewidth=0.55)
-    ax.axhline(GLOBAL_T2_LIMIT, linestyle="--",
-               label=f"T² limit = {GLOBAL_T2_LIMIT}")
-    ax.set_xlabel("Original row index")
-    ax.set_ylabel("Hotelling T²")
-    ax.set_title(f"Turbine {turbine_id}: Global PCA T² monitoring")
-    ax.legend()
-    ax.grid(alpha=0.2)
-    fig.tight_layout()
-    fig.savefig(turbine_dir / "global_pca_T2.png", dpi=300)
-    plt.close(fig)
-
-    # SPE monitoring chart
-    fig, ax = plt.subplots(figsize=(12, 4))
-    ax.plot(result_df.index, result_df["SPE"], linewidth=0.55)
-    ax.axhline(GLOBAL_SPE_LIMIT, linestyle="--",
-               label=f"SPE limit = {GLOBAL_SPE_LIMIT}")
-    ax.set_xlabel("Original row index")
-    ax.set_ylabel("Squared Prediction Error (SPE)")
-    ax.set_title(f"Turbine {turbine_id}: Global PCA SPE monitoring")
-    ax.legend()
-    ax.grid(alpha=0.2)
-    fig.tight_layout()
-    fig.savefig(turbine_dir / "global_pca_SPE.png", dpi=300)
-    plt.close(fig)
-
-    # Confusion matrix
-    cm = np.array([[metrics["TN"], metrics["FP"]],
-                   [metrics["FN"], metrics["TP"]]])
-    fig, ax = plt.subplots(figsize=(5.5, 4.5))
-    sns.heatmap(
-        cm, annot=True, fmt="d", cmap="Blues", cbar=False,
-        xticklabels=["Predicted normal", "Predicted maintenance"],
-        yticklabels=["Actual normal", "Actual maintenance"], ax=ax
-    )
-    ax.set_title(f"Turbine {turbine_id}: Global PCA confusion matrix")
-    fig.tight_layout()
-    fig.savefig(turbine_dir / "global_pca_confusion_matrix.png", dpi=300)
+def savefig(fig, path, cfg):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=cfg.dpi, bbox_inches="tight")
     plt.close(fig)
 
 
-def run_global_pca(turbine_df, turbine_id):
-    """Run the global PCA baseline for one turbine."""
-    normal_df = turbine_df[turbine_df[LABEL_COL] == 0]
-    if len(normal_df) <= N_COMPONENTS:
+# ----------------------------- METHODS -----------------------------
+
+def run_global_pca(turbine_df, turbine_id, cfg):
+    """M1: global PCA with T2/SPE monitoring."""
+    normal_df = turbine_df[turbine_df[cfg.label_col] == 0]
+    if len(normal_df) <= cfg.n_components:
         raise ValueError(f"Not enough normal samples for Turbine {turbine_id}")
 
-    scaler, pca = fit_normal_pca(normal_df)
-    t2, spe = calculate_scores(pca, scaler, turbine_df)
+    scaler, pca = fit_normal_pca(normal_df, cfg)
+    t2, spe = calculate_scores(pca, scaler, turbine_df, cfg.features)
 
-    predicted = ((t2 > GLOBAL_T2_LIMIT) | (spe > GLOBAL_SPE_LIMIT)).astype(int)
-    actual = turbine_df[LABEL_COL].isin([1, 2]).astype(int).to_numpy()
+    if cfg.global_t2_limit is None or cfg.global_spe_limit is None:
+        n_t2, n_spe = calculate_scores(pca, scaler, normal_df, cfg.features)
+        t2_lim = float(np.quantile(n_t2, cfg.global_limit_quantile))
+        spe_lim = float(np.quantile(n_spe, cfg.global_limit_quantile))
+    else:
+        t2_lim, spe_lim = cfg.global_t2_limit, cfg.global_spe_limit
+
+    predicted = ((t2 > t2_lim) | (spe > spe_lim)).astype(int)
+    actual = turbine_df[cfg.label_col].isin([1, 2]).astype(int).to_numpy()
 
     result_df = turbine_df.copy()
-    result_df["Original_Maintenance_Label"] = turbine_df[LABEL_COL].astype(int).values
-    result_df["Actual_Maintenance_Binary"] = turbine_df[LABEL_COL].isin([1, 2]).astype(int).values
+    result_df["Original_Maintenance_Label"] = turbine_df[cfg.label_col].astype(int).values
+    result_df["Actual_Maintenance"] = actual
     result_df["T2"] = t2
     result_df["SPE"] = spe
+    result_df["T2_alarm"] = (t2 > t2_lim).astype(int)
+    result_df["SPE_alarm"] = (spe > spe_lim).astype(int)
     result_df["Predicted_Maintenance"] = predicted
-    result_df["Actual_Maintenance"] = actual
 
     metrics = calculate_metrics(actual, predicted)
     metrics.update({
-        "Turbine_ID": turbine_id,
-        "Method": "Global_PCA",
+        "Turbine_ID": turbine_id, "Method": "Global_PCA",
         "PC1_variance": pca.explained_variance_ratio_[0],
         "PC2_variance": pca.explained_variance_ratio_[1],
         "PC3_variance": pca.explained_variance_ratio_[2],
-        "Cumulative_3PC_variance": float(
-            np.sum(pca.explained_variance_ratio_)
-        ),
-        "T2_limit": GLOBAL_T2_LIMIT,
-        "SPE_limit": GLOBAL_SPE_LIMIT,
+        "Cumulative_3PC_variance": float(pca.explained_variance_ratio_.sum()),
+        "T2_limit": t2_lim, "SPE_limit": spe_lim,
     })
 
-    out_dir = OUTPUT_DIR / f"Turbine_{turbine_id}" / "Global_PCA"
+    out_dir = cfg.output_dir / f"Turbine_{turbine_id}" / "Global_PCA"
     out_dir.mkdir(parents=True, exist_ok=True)
     result_df.to_csv(out_dir / "global_pca_row_level_results.csv", index=False)
-    save_global_plots(turbine_id, result_df, pca, metrics)
-
-    return metrics, result_df, pca
+    return metrics, result_df, (scaler, pca, t2_lim, spe_lim)
 
 
-def run_wind_regime_pca(turbine_df, turbine_id):
-
-    normal_df = turbine_df[turbine_df[LABEL_COL] == 0].copy()
-    if len(normal_df) < N_WIND_REGIMES * (N_COMPONENTS + 2):
+def run_wind_regime_pca(turbine_df, turbine_id, cfg):
+    """M2: wind-regime PCA (terciles of normal wind speed, per-regime PCA and limits)."""
+    normal_df = turbine_df[turbine_df[cfg.label_col] == 0]
+    if len(normal_df) < cfg.n_wind_regimes * (cfg.n_components + 2):
         raise ValueError(f"Insufficient normal data for wind-regime PCA: {turbine_id}")
 
-    # Quantile boundaries based only on normal training wind speeds.
-    _, bin_edges = pd.qcut(
-        normal_df[WIND_COL],
-        q=N_WIND_REGIMES,
-        retbins=True,
-        duplicates="drop"
-    )
-    bin_edges[0] = -np.inf
-    bin_edges[-1] = np.inf
+    _, bin_edges = pd.qcut(normal_df[cfg.wind_col], q=cfg.n_wind_regimes,
+                           retbins=True, duplicates="drop")
+    bin_edges[0], bin_edges[-1] = -np.inf, np.inf
 
-    regime_col = "Wind_Regime"
     working = turbine_df.copy()
-    working["Original_Maintenance_Label"] = turbine_df[LABEL_COL].astype(int).values
-    working["Actual_Maintenance_Binary"] = turbine_df[LABEL_COL].isin([1, 2]).astype(int).values
-    working[regime_col] = pd.cut(
-        working[WIND_COL],
-        bins=bin_edges,
-        labels=False,
-        include_lowest=True
-    )
-
-    working["T2"] = np.nan
-    working["SPE"] = np.nan
-    working["T2_limit"] = np.nan
-    working["SPE_limit"] = np.nan
+    working["Original_Maintenance_Label"] = turbine_df[cfg.label_col].astype(int).values
+    working["Actual_Maintenance"] = turbine_df[cfg.label_col].isin([1, 2]).astype(int).values
+    working["Wind_Regime"] = pd.cut(working[cfg.wind_col], bins=bin_edges,
+                                    labels=False, include_lowest=True)
+    for col in ("T2", "SPE", "T2_limit", "SPE_limit"):
+        working[col] = np.nan
     working["Predicted_Maintenance"] = 0
 
-    regime_details = []
-
-    for regime in sorted(working[regime_col].dropna().unique()):
-        regime_normal = working[
-            (working[regime_col] == regime) &
-            (working[LABEL_COL] == 0)
-        ]
-        regime_all = working[working[regime_col] == regime]
-
-        if len(regime_normal) <= N_COMPONENTS:
-            warnings.warn(
-                f"Turbine {turbine_id}, regime {regime}: too few normal samples; skipped."
-            )
+    details = []
+    for regime in sorted(working["Wind_Regime"].dropna().unique()):
+        in_regime = working["Wind_Regime"] == regime
+        regime_normal = working[in_regime & (working[cfg.label_col] == 0)]
+        regime_all = working[in_regime]
+        if len(regime_normal) <= cfg.n_components:
+            warnings.warn(f"Turbine {turbine_id}, regime {regime}: too few normal samples; skipped.")
             continue
 
-        scaler, pca = fit_normal_pca(regime_normal)
+        scaler, pca = fit_normal_pca(regime_normal, cfg)
+        tr_t2, tr_spe = calculate_scores(pca, scaler, regime_normal, cfg.features)
+        t2_lim = float(np.quantile(tr_t2, cfg.regime_limit_quantile))
+        spe_lim = float(np.quantile(tr_spe, cfg.regime_limit_quantile))
+        a_t2, a_spe = calculate_scores(pca, scaler, regime_all, cfg.features)
 
-        train_t2, train_spe = calculate_scores(pca, scaler, regime_normal)
-        t2_limit = float(np.quantile(train_t2, REGIME_LIMIT_QUANTILE))
-        spe_limit = float(np.quantile(train_spe, REGIME_LIMIT_QUANTILE))
+        idx = regime_all.index
+        working.loc[idx, "T2"] = a_t2
+        working.loc[idx, "SPE"] = a_spe
+        working.loc[idx, "T2_limit"] = t2_lim
+        working.loc[idx, "SPE_limit"] = spe_lim
+        working.loc[idx, "Predicted_Maintenance"] = ((a_t2 > t2_lim) | (a_spe > spe_lim)).astype(int)
 
-        all_t2, all_spe = calculate_scores(pca, scaler, regime_all)
-
-        working.loc[regime_all.index, "T2"] = all_t2
-        working.loc[regime_all.index, "SPE"] = all_spe
-        working.loc[regime_all.index, "T2_limit"] = t2_limit
-        working.loc[regime_all.index, "SPE_limit"] = spe_limit
-        working.loc[regime_all.index, "Predicted_Maintenance"] = (
-            (all_t2 > t2_limit) | (all_spe > spe_limit)
-        ).astype(int)
-
-        regime_details.append({
-            "Turbine_ID": turbine_id,
-            "Wind_Regime": int(regime),
-            "Normal_training_samples": len(regime_normal),
-            "All_samples": len(regime_all),
-            "T2_limit_95th_percentile": t2_limit,
-            "SPE_limit_95th_percentile": spe_limit,
-            "Cumulative_3PC_variance": float(
-                np.sum(pca.explained_variance_ratio_)
-            ),
+        details.append({
+            "Turbine_ID": turbine_id, "Wind_Regime": int(regime),
+            "Normal_training_samples": len(regime_normal), "All_samples": len(regime_all),
+            "T2_limit_95th_percentile": t2_lim, "SPE_limit_95th_percentile": spe_lim,
+            "Cumulative_3PC_variance": float(pca.explained_variance_ratio_.sum()),
         })
 
-    actual = working[LABEL_COL].isin([1, 2]).astype(int).to_numpy()
+    actual = working["Actual_Maintenance"].to_numpy()
     predicted = working["Predicted_Maintenance"].fillna(0).astype(int).to_numpy()
-
     metrics = calculate_metrics(actual, predicted)
-    metrics.update({
-        "Turbine_ID": turbine_id,
-        "Method": "Wind_Regime_PCA",
-        "Wind_regimes": N_WIND_REGIMES,
-        "Threshold_quantile": REGIME_LIMIT_QUANTILE,
-    })
+    metrics.update({"Turbine_ID": turbine_id, "Method": "Wind_Regime_PCA",
+                    "Wind_regimes": cfg.n_wind_regimes,
+                    "Threshold_quantile": cfg.regime_limit_quantile})
 
-    out_dir = OUTPUT_DIR / f"Turbine_{turbine_id}" / "Wind_Regime_PCA"
+    out_dir = cfg.output_dir / f"Turbine_{turbine_id}" / "Wind_Regime_PCA"
     out_dir.mkdir(parents=True, exist_ok=True)
     working.to_csv(out_dir / "wind_regime_pca_row_level_results.csv", index=False)
-    pd.DataFrame(regime_details).to_csv(
-        out_dir / "wind_regime_thresholds.csv", index=False
-    )
-
-    # Wind-regime performance summary
-    fig, ax = plt.subplots(figsize=(7, 4.5))
-    metric_names = ["Precision", "Recall", "F1_score", "False_Alarm_Rate"]
-    metric_values = [
-        metrics["Precision"], metrics["Recall"],
-        metrics["F1_score"], metrics["False_Alarm_Rate"]
-    ]
-    ax.bar(metric_names, metric_values)
-    ax.set_ylim(0, 1)
-    ax.set_ylabel("Score")
-    ax.set_title(f"Turbine {turbine_id}: Wind-regime PCA metrics")
-    ax.grid(axis="y", alpha=0.25)
-    fig.tight_layout()
-    fig.savefig(out_dir / "wind_regime_pca_metrics.png", dpi=300)
-    plt.close(fig)
-
-    return metrics, working, regime_details
+    pd.DataFrame(details).to_csv(out_dir / "wind_regime_thresholds.csv", index=False)
+    return metrics, working, details
 
 
+def run_three_class_classifier(turbine_df, turbine_id, cfg):
+    """M3: three-class Random Forest on a stratified 80/20 split."""
+    X = turbine_df[list(cfg.features)]
+    y = turbine_df[cfg.label_col].astype(int)
+    X_tr, X_te, y_tr, y_te, _, idx_te = train_test_split(
+        X, y, turbine_df.index, test_size=cfg.rf_test_size,
+        random_state=cfg.random_state, stratify=y)
 
+    model = RandomForestClassifier(n_estimators=300, random_state=cfg.random_state,
+                                   class_weight="balanced", min_samples_leaf=2, n_jobs=-1)
+    model.fit(X_tr, y_tr)
+    y_pred = model.predict(X_te)
 
-def run_three_class_classifier(turbine_df, turbine_id):
+    names = ["No maintenance", "Maintenance suggested", "Immediate maintenance required"]
+    report = classification_report(y_te, y_pred, labels=[0, 1, 2], target_names=names,
+                                   output_dict=True, zero_division=0)
+    report_df = pd.DataFrame(report).T
+    cm = confusion_matrix(y_te, y_pred, labels=[0, 1, 2])
+    importance_df = (pd.DataFrame({"Feature": list(cfg.features),
+                                   "Importance": model.feature_importances_})
+                     .sort_values("Importance", ascending=False))
 
-    X = turbine_df[FEATURES].copy()
-    y = turbine_df[LABEL_COL].astype(int).copy()
-
-    X_train, X_test, y_train, y_test, idx_train, idx_test = train_test_split(
-        X, y, turbine_df.index,
-        test_size=0.20,
-        random_state=42,
-        stratify=y
-    )
-
-    model = RandomForestClassifier(
-        n_estimators=300,
-        random_state=42,
-        class_weight="balanced",
-        min_samples_leaf=2,
-        n_jobs=-1
-    )
-    model.fit(X_train, y_train)
-
-    y_pred = model.predict(X_test)
-
-    class_names = {
-        0: "No maintenance",
-        1: "Maintenance suggested",
-        2: "Immediate maintenance required"
-    }
-
-    report_dict = classification_report(
-        y_test, y_pred, labels=[0, 1, 2],
-        target_names=[class_names[0], class_names[1], class_names[2]],
-        output_dict=True,
-        zero_division=0
-    )
-    report_df = pd.DataFrame(report_dict).transpose()
-
-    out_dir = OUTPUT_DIR / f"Turbine_{turbine_id}" / "Three_Class_Classification"
+    out_dir = cfg.output_dir / f"Turbine_{turbine_id}" / "Three_Class_Classification"
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    # Save held-out test predictions, preserving original labels.
-    prediction_df = turbine_df.loc[idx_test, [TURBINE_COL] + FEATURES].copy()
-    prediction_df["Original_Maintenance_Label"] = y_test.values
-    prediction_df["Predicted_Maintenance_Label"] = y_pred
-    prediction_df.to_csv(out_dir / "three_class_test_predictions.csv", index=False)
-
+    pred_df = turbine_df.loc[idx_te, [cfg.turbine_col] + list(cfg.features)].copy()
+    pred_df["Original_Maintenance_Label"] = y_te.values
+    pred_df["Predicted_Maintenance_Label"] = y_pred
+    pred_df.to_csv(out_dir / "three_class_test_predictions.csv", index=False)
     report_df.to_csv(out_dir / "three_class_classification_report.csv")
-
-    # Save confusion matrix as CSV and PNG.
-    cm = confusion_matrix(y_test, y_pred, labels=[0, 1, 2])
-    cm_df = pd.DataFrame(
-        cm,
-        index=["Actual_0_No_maintenance", "Actual_1_Maintenance_suggested",
-               "Actual_2_Immediate_maintenance"],
-        columns=["Predicted_0_No_maintenance", "Predicted_1_Maintenance_suggested",
-                 "Predicted_2_Immediate_maintenance"]
-    )
-    cm_df.to_csv(out_dir / "three_class_confusion_matrix.csv")
-
-    fig, ax = plt.subplots(figsize=(7, 5.5))
-    sns.heatmap(
-        cm, annot=True, fmt="d", cmap="Blues", cbar=False,
-        xticklabels=["0: No maintenance", "1: Suggested", "2: Immediate"],
-        yticklabels=["0: No maintenance", "1: Suggested", "2: Immediate"],
-        ax=ax
-    )
-    ax.set_xlabel("Predicted class")
-    ax.set_ylabel("Actual class")
-    ax.set_title(f"Turbine {turbine_id}: Three-class Random Forest")
-    plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
-    plt.setp(ax.get_yticklabels(), rotation=0)
-    fig.tight_layout()
-    fig.savefig(out_dir / "three_class_confusion_matrix.png", dpi=300)
-    plt.close(fig)
-
-    # Feature importance
-    importance_df = pd.DataFrame({
-        "Feature": FEATURES,
-        "Importance": model.feature_importances_
-    }).sort_values("Importance", ascending=False)
+    pd.DataFrame(cm).to_csv(out_dir / "three_class_confusion_matrix.csv")
     importance_df.to_csv(out_dir / "three_class_feature_importance.csv", index=False)
 
-    fig, ax = plt.subplots(figsize=(8, 5))
-    sns.barplot(data=importance_df, x="Importance", y="Feature", ax=ax)
-    ax.set_title(f"Turbine {turbine_id}: Random Forest feature importance")
-    fig.tight_layout()
-    fig.savefig(out_dir / "three_class_feature_importance.png", dpi=300)
-    plt.close(fig)
-
+    y_te_bin = (y_te.to_numpy() > 0).astype(int)
+    y_pr_bin = (y_pred > 0).astype(int)
+    majority = float((y_te == 0).mean())
     summary = {
-        "Turbine_ID": turbine_id,
-        "Model": "RandomForest_3_class",
-        "Test_samples": len(y_test),
-        "Accuracy": accuracy_score(y_test, y_pred),
-        "Macro_precision": report_dict["macro avg"]["precision"],
-        "Macro_recall": report_dict["macro avg"]["recall"],
-        "Macro_F1": report_dict["macro avg"]["f1-score"],
-        "Weighted_F1": report_dict["weighted avg"]["f1-score"],
+        "Turbine_ID": turbine_id, "Test_rows": len(y_te),
+        "Accuracy": accuracy_score(y_te, y_pred),
+        "Majority_class_accuracy": majority,
+        "Macro_precision": report["macro avg"]["precision"],
+        "Macro_recall": report["macro avg"]["recall"],
+        "Macro_F1": report["macro avg"]["f1-score"],
+        "Weighted_F1": report["weighted avg"]["f1-score"],
+        "Recall_L0": report[names[0]]["recall"],
+        "Recall_L1": report[names[1]]["recall"],
+        "Recall_L2": report[names[2]]["recall"],
+        "Binary_rows_flagged": int(y_pr_bin.sum()),
+        "Binary_recall": recall_score(y_te_bin, y_pr_bin, zero_division=0),
+    }
+    return summary, cm, importance_df
+
+
+# ----------------------------- RESULTS-SECTION ANALYSES -----------------------------
+
+def table_10_11(df, cfg, tab_dir):
+    desc = df[list(cfg.features)].agg(["min", "mean", "max", "std"]).T
+    desc.columns = ["Min", "Mean", "Max", "Std_dev"]
+    desc.insert(0, "Sensor", [SHORT_NAMES[f] for f in desc.index])
+    desc.to_csv(tab_dir / "Table_10_descriptive_statistics.csv")
+
+    counts = (df.groupby([cfg.turbine_col, cfg.label_col]).size().unstack(fill_value=0))
+    counts.columns = [f"Label_{c}" for c in counts.columns]
+    counts["Positive_1_2"] = counts.get("Label_1", 0) + counts.get("Label_2", 0)
+    counts["Rows"] = counts[[c for c in counts.columns if c.startswith("Label_")]].sum(axis=1)
+    counts["Prevalence_pct"] = 100 * counts["Positive_1_2"] / counts["Rows"]
+    counts.to_csv(tab_dir / "Table_11_label_counts.csv")
+
+
+def variance_and_correlation(turbine_df, turbine_id, cfg):
+    """Section 8.1: full healthy-reference spectrum (8 PCs) and max channel correlation."""
+    normal = turbine_df[turbine_df[cfg.label_col] == 0]
+    scaler, pca_full = fit_normal_pca(normal, cfg, n_components=len(cfg.features))
+    corr = normal[list(cfg.features)].corr().to_numpy()
+    off = np.abs(corr[~np.eye(len(corr), dtype=bool)])
+    row = {"Turbine_ID": turbine_id,
+           "Max_abs_offdiag_correlation": float(off.max()),
+           "Min_PC_variance": float(pca_full.explained_variance_ratio_.min()),
+           "Max_PC_variance": float(pca_full.explained_variance_ratio_.max()),
+           "Cum_variance_3PC": float(pca_full.explained_variance_ratio_[:3].sum()),
+           "PCs_for_80pct": int(np.searchsorted(np.cumsum(pca_full.explained_variance_ratio_), 0.80) + 1)}
+    for i, r in enumerate(pca_full.explained_variance_ratio_, 1):
+        row[f"PC{i}_variance"] = float(r)
+    return row, pca_full
+
+
+def alarm_breakdown(res_df, turbine_id, cfg):
+    """Section 8.2: alarms by chart and by label class."""
+    n = len(res_df)
+    row = {"Turbine_ID": turbine_id, "Rows": n,
+           "Alarms_total": int(res_df["Predicted_Maintenance"].sum()),
+           "Alarm_rate_pct": 100 * res_df["Predicted_Maintenance"].mean(),
+           "T2_alarms": int(res_df["T2_alarm"].sum()),
+           "SPE_alarms": int(res_df["SPE_alarm"].sum()),
+           "Both_alarms": int((res_df["T2_alarm"] & res_df["SPE_alarm"]).sum()),
+           "T2_exceed_pct": 100 * res_df["T2_alarm"].mean(),
+           "SPE_exceed_pct": 100 * res_df["SPE_alarm"].mean()}
+    for lab in (0, 1, 2):
+        sub = res_df[res_df[cfg.label_col] == lab]
+        row[f"Alarm_rate_Label{lab}_pct"] = 100 * sub["Predicted_Maintenance"].mean()
+        row[f"Mean_T2_Label{lab}"] = sub["T2"].mean()
+        row[f"Mean_SPE_Label{lab}"] = sub["SPE"].mean()
+    return row
+
+
+def stats_rows(res_df, metrics, method, turbine_id):
+    """Table 14 row: random-flagging reference and Wilson intervals."""
+    N = len(res_df)
+    P = int(res_df["Actual_Maintenance"].sum())
+    A, TP, FP = metrics["Total_alarms"], metrics["TP"], metrics["FP"]
+    mean, sd, z, p = random_flagging_reference(N, P, A, TP)
+    r_lo, r_hi = wilson_interval(TP, P)
+    f_lo, f_hi = wilson_interval(FP, N - P)
+    p_lo, p_hi = wilson_interval(TP, A)
+    return {
+        "Turbine_ID": turbine_id, "Method": method, "Rows": N, "Positives": P,
+        "Alarms": A, "Alarm_rate": A / N, "Prevalence": P / N,
+        "Expected_TP": mean, "SD_TP": sd, "Observed_TP": TP, "z": z, "One_sided_p": p,
+        "Recall_CI_low_pct": 100 * r_lo, "Recall_CI_high_pct": 100 * r_hi,
+        "FAR_CI_low_pct": 100 * f_lo, "FAR_CI_high_pct": 100 * f_hi,
+        "Precision_CI_low_pct": 100 * p_lo, "Precision_CI_high_pct": 100 * p_hi,
     }
 
-    print("\nThree-class Random Forest:")
-    print(f"  Test samples: {summary['Test_samples']}")
-    print(f"  Accuracy: {summary['Accuracy']:.4f}")
-    print(f"  Macro precision: {summary['Macro_precision']:.4f}")
-    print(f"  Macro recall: {summary['Macro_recall']:.4f}")
-    print(f"  Macro F1: {summary['Macro_F1']:.4f}")
-    print(f"  Weighted F1: {summary['Weighted_F1']:.4f}")
-    print("\nClass-wise report:")
-    print(report_df.round(4))
 
-    return summary
+def threshold_free(res_df, turbine_id, cfg):
+    """Table 15 + univariate channel AUCs (Section 8.4)."""
+    y = res_df["Actual_Maintenance"].to_numpy()
+    y2 = (res_df[cfg.label_col] == 2).astype(int).to_numpy()
+    rows = []
+    for score in ("T2", "SPE"):
+        s = res_df[score].to_numpy()
+        rows.append({"Turbine_ID": turbine_id, "Score": score.replace("T2", "T²"),
+                     "ROC_AUC": roc_auc_score(y, s),
+                     "Average_precision": average_precision_score(y, s),
+                     "Prevalence": y.mean(),
+                     "ROC_AUC_Label2_only": roc_auc_score(y2, s)})
+    uni = [{"Turbine_ID": turbine_id, "Channel": f,
+            "Univariate_ROC_AUC": roc_auc_score(y, res_df[f].to_numpy())}
+           for f in cfg.features]
+    return rows, uni
+
+
+def sensitivity(turbine_df, turbine_id, cfg):
+    """Table 17: vary k and the empirical control-limit percentile (global model)."""
+    normal = turbine_df[turbine_df[cfg.label_col] == 0]
+    y = turbine_df[cfg.label_col].isin([1, 2]).astype(int).to_numpy()
+    N, P = len(y), int(y.sum())
+    rows = []
+    for k in cfg.sens_k:
+        scaler, pca = fit_normal_pca(normal, cfg, n_components=k)
+        n_t2, n_spe = calculate_scores(pca, scaler, normal, cfg.features)
+        t2, spe = calculate_scores(pca, scaler, turbine_df, cfg.features)
+        auc_t2, auc_spe = roc_auc_score(y, t2), roc_auc_score(y, spe)
+        for q in cfg.sens_quantiles:
+            pred = ((t2 > np.quantile(n_t2, q)) | (spe > np.quantile(n_spe, q))).astype(int)
+            m = calculate_metrics(y, pred)
+            mean, sd, z, p = random_flagging_reference(N, P, m["Total_alarms"], m["TP"])
+            rows.append({"Turbine_ID": turbine_id, "k": k, "Percentile": q,
+                         "Cum_variance_pct": 100 * pca.explained_variance_ratio_.sum(),
+                         "Recall_pct": 100 * m["Recall"], "FAR_pct": 100 * m["False_Alarm_Rate"],
+                         "TP": m["TP"], "Expected_TP": mean, "One_sided_p": p,
+                         "AUC_T2": auc_t2, "AUC_SPE": auc_spe})
+    return rows
+
+
+# ----------------------------- FIGURES (Results section) -----------------------------
+
+def fig7_scree_loadings(pca_full, pca3, cfg, out):
+    """Figure 7: (a) scree plot, (b) loadings of PC1-PC3 (Turbine 1)."""
+    ratios = pca_full.explained_variance_ratio_
+    p = len(ratios)
+    comps = sign_convention(pca3.components_)  # (3, p)
+    loadings = comps.T                          # (p, 3)
+
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), gridspec_kw={"width_ratios": [1, 1.15]})
+    ax = axes[0]
+    x = np.arange(1, p + 1)
+    ax.bar(x, ratios, color="#4C78A8")
+    ax.plot(x, np.cumsum(ratios), "-o", color="#E15759")
+    ax.axhline(1 / p, color="gray", linestyle=":", linewidth=2)
+    ax.text(p - 0.1, 1 / p + 0.03, "1/8", color="gray", ha="right")
+    ax.set_xlabel("Principal component")
+    ax.set_ylabel("Explained variance ratio")
+    ax.set_title("(a) Scree plot, Turbine 1")
+    ax.set_xticks(x)
+    ax.set_ylim(0, 1.02)
+
+    ax = axes[1]
+    im = ax.imshow(loadings, cmap="RdBu_r", vmin=-0.75, vmax=0.75, aspect="auto")
+    for i in range(loadings.shape[0]):
+        for j in range(loadings.shape[1]):
+            ax.text(j, i, f"{loadings[i, j]:+.2f}", ha="center", va="center", fontsize=9)
+    ax.set_xticks(range(3))
+    ax.set_xticklabels(["PC1", "PC2", "PC3"])
+    ax.set_yticks(range(p))
+    ax.set_yticklabels([SHORT_NAMES[f] for f in cfg.features])
+    ax.set_title("(b) Loadings, PC1–PC3")
+    fig.tight_layout()
+    savefig(fig, out / "Figure_7_scree_and_loadings.png", cfg)
+
+
+def fig8_control_charts(res_df, turbine_id, t2_lim, spe_lim, cfg, out):
+    """Figure 8: T2 (upper) and SPE (lower) control charts over the original row order."""
+    pos = np.arange(len(res_df))
+    fig, axes = plt.subplots(2, 1, figsize=(12, 7), sharex=True)
+    for ax, col, lim, name in ((axes[0], "T2", t2_lim, "Hotelling T²"),
+                               (axes[1], "SPE", spe_lim, "Squared Prediction Error (SPE)")):
+        ax.plot(pos, res_df[col].to_numpy(), linewidth=0.55, color="#1f77b4")
+        lab = f"T² limit = {lim:.3f}" if col == "T2" else f"SPE limit = {lim:.3f}"
+        ax.axhline(lim, linestyle="--", color="#1f77b4", label=lab)
+        ax.set_ylabel(name)
+        ax.set_title(f"Turbine {turbine_id}: Global PCA {'T²' if col == 'T2' else 'SPE'} monitoring")
+        ax.legend(loc="upper left" if col == "T2" else "upper right")
+        ax.grid(alpha=0.2)
+    axes[1].set_xlabel("Original row index")
+    fig.tight_layout()
+    savefig(fig, out / f"Figure_8_T2_SPE_control_charts_T{turbine_id}.png", cfg)
+
+
+def fig9_pca_confusion(global_metrics_by_turbine, cfg, out):
+    """Figure 9: global-PCA confusion matrices, both turbines side by side."""
+    ids = sorted(global_metrics_by_turbine)
+    fig, axes = plt.subplots(1, len(ids), figsize=(5.5 * len(ids), 4.6))
+    axes = np.atleast_1d(axes)
+    for ax, tid in zip(axes, ids):
+        m = global_metrics_by_turbine[tid]
+        cm = np.array([[m["TN"], m["FP"]], [m["FN"], m["TP"]]])
+        sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False, ax=ax,
+                    xticklabels=["Predicted normal", "Predicted maintenance"],
+                    yticklabels=["Actual normal", "Actual maintenance"])
+        ax.set_title(f"Turbine {tid}: Global PCA confusion matrix")
+    fig.tight_layout()
+    savefig(fig, out / "Figure_9_global_pca_confusion_matrices.png", cfg)
+
+
+def fig10_wilson(stats_df, cfg, out):
+    """Figure 10: recall / FAR / precision with 95% Wilson intervals vs random flagging."""
+    d = stats_df.copy().reset_index(drop=True)
+    labels = [f"T{r.Turbine_ID} {'Global' if r.Method == 'Global_PCA' else 'Wind-reg.'}"
+              for r in d.itertuples()]
+    colors = ["#4C78A8" if m == "Global_PCA" else "#F58518" for m in d["Method"]]
+    ypos = np.arange(len(d))
+    alarm_ref = 100 * d["Alarm_rate"].mean()
+    prev_ref = 100 * d["Prevalence"].mean()
+
+    panels = [
+        ("Recall (%)", 100 * d["Observed_TP"] / d["Positives"],
+         d["Recall_CI_low_pct"], d["Recall_CI_high_pct"], alarm_ref, "random ref."),
+        ("False-alarm rate (%)", 100 * (d["Alarms"] - d["Observed_TP"]) / (d["Rows"] - d["Positives"]),
+         d["FAR_CI_low_pct"], d["FAR_CI_high_pct"], alarm_ref, "random ref."),
+        ("Precision (%)", 100 * d["Observed_TP"] / d["Alarms"],
+         d["Precision_CI_low_pct"], d["Precision_CI_high_pct"], prev_ref, "prevalence"),
+    ]
+    fig, axes = plt.subplots(1, 3, figsize=(10, 3.6), sharey=True)
+    for ax, (xlabel, val, lo, hi, ref, ref_name) in zip(axes, panels):
+        for y, v, l, h, c in zip(ypos, val, lo, hi, colors):
+            ax.errorbar(v, y, xerr=[[v - l], [h - v]], fmt="o", color=c, capsize=3, lw=1.8)
+        ax.axvline(ref, color="gray", linestyle="--", linewidth=2)
+        ax.set_title(ref_name, fontsize=8, color="gray", pad=14)
+        ax.set_xlabel(xlabel)
+        ax.grid(axis="x", alpha=0.25)
+    axes[0].set_yticks(ypos)
+    axes[0].set_yticklabels(labels)
+    axes[0].invert_yaxis()
+    fig.tight_layout()
+    savefig(fig, out / "Figure_10_wilson_intervals.png", cfg)
+
+
+def fig11_rf_confusion(rf_cms, cfg, out):
+    """Figure 11: three-class Random Forest confusion matrices."""
+    ids = sorted(rf_cms)
+    tick = ["0: No maintenance", "1: Suggested", "2: Immediate"]
+    fig, axes = plt.subplots(1, len(ids), figsize=(7 * len(ids), 5.5))
+    axes = np.atleast_1d(axes)
+    for ax, tid in zip(axes, ids):
+        sns.heatmap(rf_cms[tid], annot=True, fmt="d", cmap="Blues", cbar=False, ax=ax,
+                    xticklabels=tick, yticklabels=tick)
+        ax.set_xlabel("Predicted class")
+        ax.set_ylabel("Actual class")
+        ax.set_title(f"Turbine {tid}: Three-class Random Forest")
+        plt.setp(ax.get_xticklabels(), rotation=20, ha="right")
+        plt.setp(ax.get_yticklabels(), rotation=0)
+    fig.tight_layout()
+    savefig(fig, out / "Figure_11_rf_confusion_matrices.png", cfg)
+
+
+def fig12_rf_importance(rf_imps, cfg, out):
+    """Figure 12: Random Forest feature importances, both turbines."""
+    ids = sorted(rf_imps)
+    fig, axes = plt.subplots(1, len(ids), figsize=(8.5 * len(ids), 5))
+    axes = np.atleast_1d(axes)
+    for ax, tid in zip(axes, ids):
+        sns.barplot(data=rf_imps[tid], x="Importance", y="Feature", ax=ax, color="#3274A1")
+        ax.set_title(f"Turbine {tid}: Random Forest feature importance")
+    fig.tight_layout()
+    savefig(fig, out / "Figure_12_rf_feature_importance.png", cfg)
 
 
 # ---------------------------------- MAIN ----------------------------------
 
-def main():
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    if not CSV_PATH.exists():
-        raise FileNotFoundError(
-            f"Dataset not found: {CSV_PATH.resolve()}\n"
-            "Place the CSV in the same folder as this script or update CSV_PATH."
-        )
-
-    df = pd.read_csv(CSV_PATH)
-
-    required_columns = [TURBINE_COL, LABEL_COL] + FEATURES
-    missing = [col for col in required_columns if col not in df.columns]
+def load_data(cfg):
+    if not cfg.csv_path.exists():
+        raise FileNotFoundError(f"Dataset not found: {cfg.csv_path.resolve()}\n"
+                                "Pass the file with --csv or edit DEFAULT_CSV.")
+    df = pd.read_csv(cfg.csv_path)
+    required = [cfg.turbine_col, cfg.label_col, *cfg.features]
+    missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
+    df = df[required].copy()
+    n0 = len(df)
+    df = df.dropna(subset=required)
+    if len(df) != n0:
+        print(f"Removed {n0 - len(df)} rows containing missing values.")
+    df[cfg.label_col] = df[cfg.label_col].astype(int)
+    bad = sorted(set(df[cfg.label_col].unique()) - {0, 1, 2})
+    if bad:
+        raise ValueError(f"Unexpected maintenance labels: {bad}")
+    return df
 
-    # Keep only required columns and remove rows with missing values in them.
-    df = df[required_columns].copy()
-    initial_rows = len(df)
-    df = df.dropna(subset=required_columns)
-    if len(df) != initial_rows:
-        print(f"Removed {initial_rows - len(df)} rows containing missing values.")
 
-    df[LABEL_COL] = df[LABEL_COL].astype(int)
-    unexpected_labels = sorted(set(df[LABEL_COL].unique()) - {0, 1, 2})
-    if unexpected_labels:
-        raise ValueError(f"Unexpected maintenance labels: {unexpected_labels}")
+def main(cfg):
+    out = cfg.output_dir
+    fig_dir = out / "paper_figures"
+    tab_dir = out / "paper_tables"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    tab_dir.mkdir(parents=True, exist_ok=True)
+    sns.set_theme(style="white", rc={"axes.edgecolor": "black", "axes.linewidth": 0.8})
 
-    print("\nDATASET OVERVIEW")
-    print("----------------")
-    print(f"Rows used: {len(df):,}")
-    print(f"Columns: {len(df.columns)}")
-    print("\nMaintenance label counts:")
-    print(df[LABEL_COL].value_counts().sort_index())
-    print("\nRows per turbine:")
-    print(df[TURBINE_COL].value_counts().sort_index())
+    df = load_data(cfg)
+    print(f"Rows used: {len(df):,}\n{df[cfg.label_col].value_counts().sort_index()}")
+    table_10_11(df, cfg, tab_dir)
 
-    all_metrics = []
-    all_regime_details = []
-    three_class_summaries = []
+    all_metrics, stats_rows_all, var_rows, alarm_rows = [], [], [], []
+    tf_rows, uni_rows, sens_rows, rf_rows = [], [], [], []
+    global_by_t, rf_cms, rf_imps, regime_details_all = {}, {}, {}, []
+    first_turbine = sorted(df[cfg.turbine_col].unique())[0]
 
-    for turbine_id in sorted(df[TURBINE_COL].unique()):
-        turbine_df = df[df[TURBINE_COL] == turbine_id].copy()
+    for tid in sorted(df[cfg.turbine_col].unique()):
+        tdf = df[df[cfg.turbine_col] == tid].copy()
+        print(f"\n{'=' * 60}\nTURBINE {tid}\n{'=' * 60}")
 
-        print(f"\n{'=' * 60}")
-        print(f"PROCESSING TURBINE {turbine_id}")
-        print(f"{'=' * 60}")
+        g_metrics, g_res, (scaler, pca3, t2_lim, spe_lim) = run_global_pca(tdf, tid, cfg)
+        w_metrics, w_res, regime_details = run_wind_regime_pca(tdf, tid, cfg)
+        rf_summary, rf_cm, rf_imp = run_three_class_classifier(tdf, tid, cfg)
 
-        global_metrics, _, pca = run_global_pca(turbine_df, turbine_id)
-        wind_metrics, _, regime_details = run_wind_regime_pca(
-            turbine_df, turbine_id
-        )
-        three_class_summary = run_three_class_classifier(turbine_df, turbine_id)
+        all_metrics += [g_metrics, w_metrics]
+        global_by_t[tid] = g_metrics
+        rf_rows.append(rf_summary)
+        rf_cms[tid], rf_imps[tid] = rf_cm, rf_imp
+        regime_details_all += regime_details
 
-        all_metrics.extend([global_metrics, wind_metrics])
-        three_class_summaries.append(three_class_summary)
-        all_regime_details.extend(regime_details)
+        stats_rows_all.append(stats_rows(g_res, g_metrics, "Global_PCA", tid))
+        stats_rows_all.append(stats_rows(w_res, w_metrics, "Wind_Regime_PCA", tid))
 
-        print("\nGlobal PCA:")
-        for key in ["TP", "FP", "TN", "FN", "Precision", "Recall",
-                    "F1_score", "False_Alarm_Rate", "Total_alarms",
-                    "Cumulative_3PC_variance"]:
-            if key in global_metrics:
-                print(f"  {key}: {global_metrics[key]}")
+        v_row, pca_full = variance_and_correlation(tdf, tid, cfg)
+        var_rows.append(v_row)
+        alarm_rows.append(alarm_breakdown(g_res, tid, cfg))
+        tf, uni = threshold_free(g_res, tid, cfg)
+        tf_rows += tf
+        uni_rows += uni
+        sens_rows += sensitivity(tdf, tid, cfg)
 
-        print("\nWind-regime PCA:")
-        for key in ["TP", "FP", "TN", "FN", "Precision", "Recall",
-                    "F1_score", "False_Alarm_Rate", "Total_alarms"]:
-            print(f"  {key}: {wind_metrics[key]}")
+        # Figure 7 uses Turbine 1 (first turbine); Figure 8 is drawn for every turbine.
+        if tid == first_turbine:
+            fig7_scree_loadings(pca_full, pca3, cfg, fig_dir)
+        fig8_control_charts(g_res.reset_index(drop=True), tid, t2_lim, spe_lim, cfg, fig_dir)
 
-        print("\nGlobal PCA explained variance ratios:")
-        print(np.round(pca.explained_variance_ratio_, 6))
+        print(f"Global PCA : alarms={g_metrics['Total_alarms']}  TP={g_metrics['TP']}  "
+              f"recall={g_metrics['Recall']:.3f}  FAR={g_metrics['False_Alarm_Rate']:.3f}")
+        print(f"Regime PCA : alarms={w_metrics['Total_alarms']}  TP={w_metrics['TP']}  "
+              f"recall={w_metrics['Recall']:.3f}  FAR={w_metrics['False_Alarm_Rate']:.3f}")
+        print(f"Random Forest: acc={rf_summary['Accuracy']:.4f} "
+              f"(majority {rf_summary['Majority_class_accuracy']:.4f})  "
+              f"macro-F1={rf_summary['Macro_F1']:.3f}")
 
+    # Figures 9-12 (need both turbines)
     metrics_df = pd.DataFrame(all_metrics)
-    metrics_df.to_csv(OUTPUT_DIR / "combined_performance_metrics.csv", index=False)
+    stats_df = pd.DataFrame(stats_rows_all)
+    fig9_pca_confusion(global_by_t, cfg, fig_dir)
+    fig10_wilson(stats_df, cfg, fig_dir)
+    fig11_rf_confusion(rf_cms, cfg, fig_dir)
+    fig12_rf_importance(rf_imps, cfg, fig_dir)
 
-    pd.DataFrame(three_class_summaries).to_csv(
-        OUTPUT_DIR / "three_class_classifier_summary.csv", index=False
-    )
+    # Tables
+    metrics_df.to_csv(out / "combined_performance_metrics.csv", index=False)
+    t13 = metrics_df[["Turbine_ID", "Method", "Total_alarms", "TP", "FP", "FN", "TN",
+                      "Precision", "Recall", "False_Alarm_Rate", "F1_score", "Accuracy"]].copy()
+    for c in ("Precision", "Recall", "False_Alarm_Rate", "Accuracy"):
+        t13[c] = 100 * t13[c]
+    t13.to_csv(tab_dir / "Table_13_confusion_and_metrics.csv", index=False)
+    stats_df.to_csv(tab_dir / "Table_14_random_flagging_wilson.csv", index=False)
+    pd.DataFrame(tf_rows).to_csv(tab_dir / "Table_15_threshold_free_separation.csv", index=False)
+    pd.DataFrame(rf_rows).to_csv(tab_dir / "Table_16_random_forest.csv", index=False)
+    pd.DataFrame(var_rows).to_csv(tab_dir / "Section_8_1_variance_and_correlation.csv", index=False)
+    pd.DataFrame(alarm_rows).to_csv(tab_dir / "Section_8_2_alarm_breakdown.csv", index=False)
+    pd.DataFrame(uni_rows).to_csv(tab_dir / "Section_8_4_univariate_auc.csv", index=False)
 
-    regime_df = pd.DataFrame(all_regime_details)
-    regime_df.to_csv(OUTPUT_DIR / "combined_wind_regime_thresholds.csv", index=False)
+    sens_df = pd.DataFrame(sens_rows)
+    sens_df.to_csv(tab_dir / "Table_17_sensitivity_full.csv", index=False)
+    # Table 17 as printed: empirical 95% limits, one row per k
+    s95 = sens_df[np.isclose(sens_df["Percentile"], 0.95)]
+    rows17 = []
+    for k, g in s95.groupby("k"):
+        r = {"k": k, "Cum_variance_T1_pct": g[g["Turbine_ID"] == first_turbine]["Cum_variance_pct"].iloc[0]}
+        for tid, gt in g.groupby("Turbine_ID"):
+            x = gt.iloc[0]
+            r[f"T{tid}_recall_FAR_p"] = f"{x.Recall_pct:.1f} / {x.FAR_pct:.1f} / {x.One_sided_p:.2f}"
+        r["ROC_AUC_T2_mean"] = g.groupby("Turbine_ID")["AUC_T2"].first().mean()
+        r["ROC_AUC_SPE_mean"] = g.groupby("Turbine_ID")["AUC_SPE"].first().mean()
+        rows17.append(r)
+    pd.DataFrame(rows17).to_csv(tab_dir / "Table_17_sensitivity.csv", index=False)
+    print(f"\nSensitivity: {int((sens_df['One_sided_p'] < 0.05).sum())} of {len(sens_df)} "
+          "turbine/k/percentile combinations have one-sided p < 0.05")
 
-    # Direct comparison chart
-    metric_columns = ["Precision", "Recall", "F1_score", "False_Alarm_Rate"]
-    plot_df = metrics_df.melt(
-        id_vars=["Turbine_ID", "Method"],
-        value_vars=metric_columns,
-        var_name="Metric",
-        value_name="Score"
-    )
-    fig, ax = plt.subplots(figsize=(11, 5.5))
-    sns.barplot(
-        data=plot_df, x="Metric", y="Score",
-        hue=plot_df["Turbine_ID"].astype(str) + " - " + plot_df["Method"],
-        ax=ax
-    )
-    ax.set_ylim(0, 1)
-    ax.set_title("Global PCA vs Wind-regime PCA: Performance comparison")
-    ax.set_ylabel("Score")
-    ax.set_xlabel("")
-    ax.grid(axis="y", alpha=0.25)
-    ax.legend(title="Turbine - Method", bbox_to_anchor=(1.02, 1), loc="upper left")
-    fig.tight_layout()
-    fig.savefig(OUTPUT_DIR / "global_vs_wind_regime_comparison.png", dpi=300)
-    plt.close(fig)
+    pd.DataFrame(regime_details_all).to_csv(out / "combined_wind_regime_thresholds.csv", index=False)
+    pd.DataFrame(rf_rows).to_csv(out / "three_class_classifier_summary.csv", index=False)
 
-    print("\n" + "=" * 60)
-    print("COMPLETED")
-    print(f"All outputs saved in: {OUTPUT_DIR.resolve()}")
-    print("Main summary: combined_performance_metrics.csv")
-    print("Comparison plot: global_vs_wind_regime_comparison.png")
-    print("Three-class summary: three_class_classifier_summary.csv")
-    print("=" * 60)
+    print(f"\nDONE. Figures: {fig_dir.resolve()}\n      Tables:  {tab_dir.resolve()}")
+
+
+def parse_args():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    ap.add_argument("--csv", type=Path, default=DEFAULT_CSV, help="SCADA CSV file")
+    ap.add_argument("--output", type=Path, default=Path("pca_case_study_results"),
+                    help="Output directory")
+    return ap.parse_args()
 
 
 if __name__ == "__main__":
-    main()
+    a = parse_args()
+    main(Config(csv_path=a.csv, output_dir=a.output))
